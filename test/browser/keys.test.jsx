@@ -3,7 +3,8 @@ import {
 	Component,
 	render,
 	createRef,
-	createContext
+	createContext,
+	Fragment
 } from 'preact';
 import { setupRerender } from 'preact/test-utils';
 import { setupScratch, teardown } from '../_util/helpers';
@@ -1582,5 +1583,114 @@ describe('keys', () => {
 		expect(scratch.innerHTML).to.equal(
 			'<ul><li>3</li><li>1</li><li>2</li></ul>'
 		);
+	});
+
+	it('should reuse every DOM node when a large keyed list is reordered', () => {
+		const length = 2000;
+		const values = Array.from({ length }, (_, i) => i);
+		const renderList = order => (
+			<ul>
+				{order.map(value => (
+					<li key={value} data-id={value}>
+						{value}
+					</li>
+				))}
+			</ul>
+		);
+
+		render(renderList(values), scratch);
+		const originalNodes = Array.from(scratch.querySelectorAll('li'));
+
+		// A full reversal forces the O(n) keyed lookup path for every child.
+		const reversed = values.slice().reverse();
+		render(renderList(reversed), scratch);
+
+		const reorderedNodes = Array.from(scratch.querySelectorAll('li'));
+		expect(reorderedNodes).to.have.length(length);
+		expect(reorderedNodes.every(node => originalNodes.includes(node))).to.equal(
+			true,
+			'every row keeps its original DOM node'
+		);
+		expect(
+			reorderedNodes.map(node => node.getAttribute('data-id')).join(',')
+		).to.equal(reversed.join(','), 'rows end up in the new order');
+
+		// Sorting back must still reuse the same nodes and restore the order.
+		render(renderList(values), scratch);
+		const restoredNodes = Array.from(scratch.querySelectorAll('li'));
+		expect(restoredNodes.every(node => originalNodes.includes(node))).to.equal(
+			true
+		);
+		expect(
+			restoredNodes.map(node => node.getAttribute('data-id')).join(',')
+		).to.equal(values.join(','));
+	});
+
+	it('should mount a duplicate keyless child after an indexed match was used', () => {
+		const withNull = (
+			<Fragment>
+				<span>world</span>
+				{null}
+			</Fragment>
+		);
+
+		render(withNull, scratch);
+		render(
+			<Fragment>
+				<span>world</span>
+				<p>Hello</p>
+			</Fragment>,
+			scratch
+		);
+		render(withNull, scratch);
+
+		// The second keyless <span> has no unmatched old node, so it mounts rather
+		// than stealing the slot already consumed by the first <span>.
+		render(
+			<Fragment>
+				<span>world</span>
+				{null}
+				<span>world</span>
+			</Fragment>,
+			scratch
+		);
+		expect(scratch.innerHTML).to.equal('<span>world</span><span>world</span>');
+	});
+
+	it('should reorder children that use falsy keys such as 0', () => {
+		const values = [0, 1, 2, 3];
+		const renderList = order => (
+			<ul>
+				{order.map(value => (
+					<li key={value}>v{value}</li>
+				))}
+			</ul>
+		);
+
+		render(renderList(values), scratch);
+		const before = Array.from(scratch.querySelectorAll('li'));
+
+		render(renderList([3, 0, 2, 1]), scratch);
+		expect(scratch.textContent).to.equal('v3v0v2v1');
+		const after = Array.from(scratch.querySelectorAll('li'));
+		expect(after.every(node => before.includes(node))).to.equal(
+			true,
+			'falsy keys still map to and reuse their DOM node'
+		);
+	});
+
+	it('should reorder children that use an empty string as a key', () => {
+		const values = ['', 'a', 'b'];
+		const renderList = order => (
+			<ul>
+				{order.map(value => (
+					<li key={value}>v{value || 'empty'}</li>
+				))}
+			</ul>
+		);
+
+		render(renderList(values), scratch);
+		render(renderList(['b', '', 'a']), scratch);
+		expect(scratch.textContent).to.equal('vbvemptyva');
 	});
 });

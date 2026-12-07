@@ -187,6 +187,67 @@ function constructNewChildrenArray(
 	 * real reorder happened and we need to compute the minimal set of moves. */
 	let moved = 0;
 
+	/** Lazily built lookup of old children, keyed by `type` then `key`. A unique
+	 * key maps straight to its old index; a recurring key (e.g. keyless
+	 * Fragments) maps to an array of old indices. The skewed-index fast path
+	 * handles the common in-place/shift cases without touching it; the first
+	 * time a child needs a real search we build the index once so a large
+	 * reorder stays O(n) instead of degenerating into an O(n^2) scan.
+	 * `matchedMarks` tracks which indexed slots have already been consumed so a
+	 * lookup always returns the first still-unmatched old child, matching the
+	 * previous left-to-right scan semantics. */
+	let keyedMap;
+	/** @type {Uint8Array} */
+	let matchedMarks;
+
+	// Defined once for the whole diff so the hot loop doesn't allocate a closure
+	// per child. It only runs on the rare skewed-index miss.
+	const lookup = childVNode => {
+		if (!keyedMap) {
+			keyedMap = new Map();
+			matchedMarks = new Uint8Array(oldChildrenLength);
+			for (let x = 0; x < oldChildrenLength; x++) {
+				const oldChild = oldChildren[x];
+				if (oldChild) {
+					// The skewed-index fast path may already have consumed some old
+					// children before this index was lazily built; seed their marks
+					// from MATCHED so the lookup below never hands out a stale slot.
+					if (oldChild._flags & MATCHED) matchedMarks[x] = 1;
+					let byKey = keyedMap.get(oldChild.type);
+					if (!byKey) {
+						byKey = new Map();
+						keyedMap.set(oldChild.type, byKey);
+					}
+					const existing = byKey.get(oldChild.key);
+					if (existing === UNDEFINED) {
+						// Fast path: a key seen once stores its index directly,
+						// avoiding a per-child array allocation in the common
+						// unique-key case.
+						byKey.set(oldChild.key, x);
+					} else if (typeof existing == 'number') {
+						byKey.set(oldChild.key, [existing, x]);
+					} else {
+						existing.push(x);
+					}
+				}
+			}
+		}
+
+		const byKey = keyedMap.get(childVNode.type);
+		const entry = byKey ? byKey.get(childVNode.key) : UNDEFINED;
+		if (entry !== UNDEFINED) {
+			if (typeof entry == 'number') {
+				if (!matchedMarks[entry]) return entry;
+			} else {
+				for (let s = 0; s < entry.length; s++) {
+					const x = entry[s];
+					if (!matchedMarks[x]) return x;
+				}
+			}
+		}
+		return UNDEFINED;
+	};
+
 	// Hoisted: every normalization branch below writes through this array, so
 	// reading `_children` off the vnode each time is a wasted property load.
 	/** @type {VNode[]} */
@@ -246,7 +307,8 @@ function constructNewChildrenArray(
 			childVNode,
 			oldChildren,
 			skewedIndex,
-			remainingOldChildren
+			remainingOldChildren,
+			lookup
 		));
 
 		oldVNode = NULL;
@@ -256,6 +318,7 @@ function constructNewChildrenArray(
 			remainingOldChildren--;
 			if (oldVNode) {
 				oldVNode._flags |= MATCHED;
+				if (matchedMarks) matchedMarks[matchingIndex] = 1;
 			}
 		}
 
@@ -467,13 +530,16 @@ export function toChildArray(children, out) {
  * @param {VNode[]} oldChildren
  * @param {number} skewedIndex
  * @param {number} remainingOldChildren
+ * @param {() => number | undefined} lookup Lazily builds (on first use) and
+ * queries the unmatched old-child index, returning `undefined` on no match.
  * @returns {number}
  */
 function findMatchingIndex(
 	childVNode,
 	oldChildren,
 	skewedIndex,
-	remainingOldChildren
+	remainingOldChildren,
+	lookup
 ) {
 	const key = childVNode.key;
 	const type = childVNode.type;
@@ -503,27 +569,8 @@ function findMatchingIndex(
 	) {
 		return skewedIndex;
 	} else if (shouldSearch) {
-		let x;
-		for (x = skewedIndex - 1; x >= 0; x--) {
-			oldVNode = oldChildren[x];
-			if (
-				oldVNode &&
-				!(oldVNode._flags & MATCHED) &&
-				key == oldVNode.key &&
-				type == oldVNode.type
-			)
-				return x;
-		}
-		for (x = skewedIndex + 1; x < oldChildren.length; x++) {
-			oldVNode = oldChildren[x];
-			if (
-				oldVNode &&
-				!(oldVNode._flags & MATCHED) &&
-				key == oldVNode.key &&
-				type == oldVNode.type
-			)
-				return x;
-		}
+		const x = lookup(childVNode);
+		if (x !== UNDEFINED) return x;
 	}
 
 	return -1;
